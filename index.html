@@ -1343,7 +1343,8 @@
             const brand = row.brand;
             // image-resolutie: filename match → use; anders: niets (laat rich placeholder of grijs vlak doen)
             let mainImage = null;
-            const fname = (f.image_filename || '').trim();
+            // NFC: macOS levert bestandsnamen soms als NFD (é = e + accent)
+            const fname = (f.image_filename || '').trim().normalize('NFC');
             if (fname && bulkImages[fname]) {
                 mainImage = bulkImages[fname];
             } else if (!fname && sharedImage) {
@@ -2107,7 +2108,7 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                     if (!f.type.startsWith('image/')) continue;
                     try {
                         const data = await fileToImageData(f);
-                        updates[f.name] = data;
+                        updates[f.name.normalize('NFC')] = data;
                     } catch (err) { console.error('image load failed', f.name, err); }
                 }
                 setBulkImages(prev => ({ ...prev, ...updates }));
@@ -2139,34 +2140,124 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                 }
             };
 
-            const generateBulk = async () => {
-                const valid = parsed.rows.filter(r => !r.skip && r.errors.length === 0);
-                if (!valid.length) {
-                    alert('Geen geldige rijen om te genereren.');
-                    return;
-                }
-                if (!campaignLabel.trim()) {
-                    alert('Vul een campagne-naam in voor deze run.');
-                    return;
-                }
+            // ---- Pakket-zip (output van Social Media Post Automation) ----
+            // Leest socialframe/*.tsv + alleen de PNG's waar die TSV's naar
+            // verwijzen; de rest (InDesign, xlsx, rapport) wordt genegeerd.
+            // Elke TSV wordt een eigen campagne (bulk-run).
+            const [zipBatches, setZipBatches] = useState([]); // [{tsvName, label, platformId, formatId, text}]
+            const [zipImages, setZipImages] = useState({});
+            const [zipStatus, setZipStatus] = useState('');
 
-                setProgress({ done: 0, total: valid.length });
+            const FORMAT_BY_SIZE = { '1080x1080': 'feed-1-1', '1080x1350': 'feed-4-5', '1080x1920': 'story-9-16', '1200x627': 'feed-1-91' };
+
+            const onZipFile = async (file) => {
+                if (!file) return;
+                setZipStatus('Zip lezen…');
+                setZipBatches([]); setZipImages({});
+                try {
+                    const zipIn = await JSZip.loadAsync(file);
+                    const entries = Object.values(zipIn.files).filter(f => !f.dir && !f.name.includes('__MACOSX'));
+                    const tsvEntries = entries.filter(f => /\.tsv$/i.test(f.name));
+                    if (!tsvEntries.length) { setZipStatus('Geen .tsv gevonden in deze zip.'); return; }
+
+                    const zipBase = file.name.replace(/\.zip$/i, '').replace(/\s*-\s*pakket\s+[\d-]+$/i, '').trim();
+                    const batches = [];
+                    const wanted = new Set();
+                    for (const e of tsvEntries) {
+                        const text = await e.async('string');
+                        const tsvName = e.name.split('/').pop().replace(/\.tsv$/i, '');
+                        // "SocialFrame - Meta (1080x1350)" → platform meta, format feed-4-5
+                        const m = tsvName.match(/-\s*([^()]+?)\s*\((\d+x\d+)\)/i);
+                        const platRaw = (m?.[1] || '').trim().toLowerCase();
+                        const platformId = PLATFORMS[platRaw] ? platRaw
+                            : (Object.keys(PLATFORMS).find(k => PLATFORMS[k].name.toLowerCase() === platRaw) || defaults.platformId);
+                        const formatId = FORMAT_BY_SIZE[m?.[2]] || defaults.formatId;
+                        const short = tsvName.replace(/^SocialFrame\s*-\s*/i, '');
+                        batches.push({ tsvName, label: `${zipBase} – ${short}`, platformId, formatId, text });
+
+                        const lines = text.replace(/\r\n/g, '\n').split('\n').filter(l => l.trim());
+                        const col = (lines[0] || '').split('\t').map(c => c.trim().toLowerCase()).indexOf('image_filename');
+                        if (col >= 0) lines.slice(1).forEach(l => {
+                            const fn = (l.split('\t')[col] || '').trim();
+                            if (fn) wanted.add(fn.normalize('NFC'));
+                        });
+                    }
+
+                    const images = {};
+                    const imgEntries = entries.filter(f => /\.(png|jpe?g|webp)$/i.test(f.name));
+                    let n = 0;
+                    for (const e of imgEntries) {
+                        const base = e.name.split('/').pop().normalize('NFC');
+                        if (!wanted.has(base) || images[base]) continue;
+                        setZipStatus(`Beelden laden… ${++n}/${wanted.size}`);
+                        const blob = await e.async('blob');
+                        images[base] = await fileToImageData(blob);
+                    }
+                    const missing = [...wanted].filter(fn => !images[fn]);
+
+                    // Merk voorselecteren als de zipnaam een brand-kit noemt
+                    if (!defaults.brand) {
+                        const lc = file.name.toLowerCase();
+                        const hit = brandKits.find(k => (k.name && lc.includes(k.name.toLowerCase())) || (k.senderName && lc.includes(k.senderName.toLowerCase())));
+                        if (hit) setDefaults(d => ({ ...d, brand: hit }));
+                    }
+
+                    setMode('simple'); // brand/frame-keuze staat alleen in simple-mode
+                    batches.sort((a, b) => a.tsvName.localeCompare(b.tsvName));
+                    setZipBatches(batches);
+                    setZipImages(images);
+                    setZipStatus(`${batches.length} campagnes · ${Object.keys(images).length} beelden geladen`
+                        + (missing.length ? ` · ⚠ ${missing.length} beeld(en) niet in zip: ${missing.slice(0, 3).join(', ')}${missing.length > 3 ? '…' : ''}` : ''));
+                } catch (err) {
+                    console.error('zip import failed', err);
+                    setZipStatus(`Zip lezen mislukt: ${err.message || err}`);
+                }
+            };
+
+            const zipParsed = zipBatches.map(b => ({
+                ...b,
+                parsed: parseTSV(b.text, 'simple', { ...defaults, platformId: b.platformId, formatId: b.formatId }, brandKits),
+            }));
+
+            const newRunId = () => (typeof crypto !== 'undefined' && crypto.randomUUID)
+                ? crypto.randomUUID()
+                : `run-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+            const generateAllFromZip = async () => {
+                if (!defaults.brand) { alert('Kies eerst een brand.'); return; }
+                const jobs = zipParsed.map(b => ({ ...b, valid: b.parsed.rows.filter(r => r.errors.length === 0) })).filter(b => b.valid.length);
+                const total = jobs.reduce((s, b) => s + b.valid.length, 0);
+                if (!total) { alert('Geen geldige rijen in de zip.'); return; }
+
+                setProgress({ done: 0, total });
                 const zip = new JSZip();
-                const reportLines = [`SocialFrame v3 — bulk export`, `Campagne: ${campaignLabel}`, `Modus: ${mode}`, `Totaal verwerkt: ${valid.length}`, ''];
+                let done = 0;
+                for (const b of jobs) {
+                    const folder = zip.folder(b.label.replace(/[^a-z0-9 ()_-]/gi, '_'));
+                    const { reportLines } = await renderRows({
+                        rows: b.valid, label: b.label, images: zipImages, shared: null, zip: folder,
+                        onRowDone: () => setProgress({ done: ++done, total }),
+                    });
+                    folder.file('_report.txt', reportLines.join('\n'));
+                }
+                const zipBlob = await zip.generateAsync({ type: 'blob' });
+                const zipBase = (jobs[0].label.split(' – ')[0] || 'socialframe').replace(/[^a-z0-9_-]/gi, '_');
+                saveAs(zipBlob, `${zipBase}_${Date.now()}.zip`);
+                setProgress(null);
+                if (onMockupsAdded) onMockupsAdded();
+            };
 
-                // Eén bulk_run_id voor alle mockups in deze batch — gebruikt om
-                // ze later in de Gallery te groeperen.
-                const bulkRunId = (typeof crypto !== 'undefined' && crypto.randomUUID)
-                    ? crypto.randomUUID()
-                    : `run-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-                const bulkRunLabel = campaignLabel.trim();
-
+            // Rendert rijen naar PNG's in `zip` en slaat ze op in de cloud-gallery
+            // onder één bulk-run. Gedeeld door TSV-plak en pakket-zip.
+            const renderRows = async ({ rows, label, images, shared, zip, onRowDone }) => {
+                const bulkRunId = newRunId();
+                const bulkRunLabel = label;
+                const reportLines = [`SocialFrame v3 – bulk export`, `Campagne: ${label}`, `Modus: ${mode}`, `Totaal verwerkt: ${rows.length}`, ''];
                 let cloudSaved = 0;
-
-                for (let i = 0; i < valid.length; i++) {
-                    const row = valid[i];
+                for (let i = 0; i < rows.length; i++) {
+                    const row = rows[i];
                     try {
-                        const { content, style } = buildContentForRow(row, bulkImages, sharedImage);
+                        const { content, style } = buildContentForRow(row, images, shared);
                         const canvas = await renderToCanvas({
                             platformId: row.platformId,
                             formatId: row.formatId,
@@ -2208,8 +2299,29 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                         console.error('bulk render failed', row, err);
                         reportLines.push(`FAIL row ${row.rowNum}: ${err.message || err}`);
                     }
-                    setProgress({ done: i + 1, total: valid.length });
+                    if (onRowDone) onRowDone(i + 1);
                 }
+                reportLines.push('', `Cloud-gallery: ${cloudSaved}/${rows.length} mockups opgeslagen onder "${bulkRunLabel}".`);
+                return { bulkRunId, bulkRunLabel, reportLines };
+            };
+
+            const generateBulk = async () => {
+                const valid = parsed.rows.filter(r => !r.skip && r.errors.length === 0);
+                if (!valid.length) {
+                    alert('Geen geldige rijen om te genereren.');
+                    return;
+                }
+                if (!campaignLabel.trim()) {
+                    alert('Vul een campagne-naam in voor deze run.');
+                    return;
+                }
+
+                setProgress({ done: 0, total: valid.length });
+                const zip = new JSZip();
+                const { bulkRunId, bulkRunLabel, reportLines } = await renderRows({
+                    rows: valid, label: campaignLabel.trim(), images: bulkImages, shared: sharedImage, zip,
+                    onRowDone: (n) => setProgress({ done: n, total: valid.length }),
+                });
 
                 // Skipped rows
                 const skipped = parsed.rows.filter(r => r.skip || r.errors.length);
@@ -2219,8 +2331,6 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                         reportLines.push(`SKIP row ${r.rowNum}: ${r.skip ? '(handmatig)' : r.errors.join('; ')}`);
                     }
                 }
-
-                reportLines.push('', `Cloud-gallery: ${cloudSaved}/${valid.length} mockups opgeslagen onder "${bulkRunLabel}".`);
 
                 zip.file('_report.txt', reportLines.join('\n'));
                 const safeLabel = bulkRunLabel.replace(/[^a-z0-9_-]/gi, '_');
@@ -2235,6 +2345,41 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
 
             return (
                 <div className="p-4 space-y-4 animate-fade-in flex-grow overflow-y-auto">
+                    {/* Pakket-zip import */}
+                    <div
+                        className="p-3 bg-dark-900 border border-dashed border-blue-700/60 rounded-lg text-xs text-gray-400 hover:border-blue-500 transition-colors"
+                        onDragOver={e => e.preventDefault()}
+                        onDrop={e => { e.preventDefault(); const f = Array.from(e.dataTransfer.files || []).find(x => /\.zip$/i.test(x.name)); if (f) onZipFile(f); }}
+                    >
+                        <div className="font-bold text-gray-300">Pakket-zip</div>
+                        <p className="mt-1">Sleep de zip uit Social Media Post Automation hierheen, of
+                            <label className="text-blue-400 cursor-pointer hover:underline"> kies een bestand
+                                <input type="file" accept=".zip" className="hidden" onChange={e => { onZipFile(e.target.files?.[0]); e.target.value = ''; }} />
+                            </label>. Elke TSV wordt een eigen campagne; brand en frame komen uit de instellingen hieronder.</p>
+                        {zipStatus && <p className="mt-2 text-[11px] text-gray-300">{zipStatus}</p>}
+                        {zipParsed.length > 0 && (
+                            <div className="mt-2 space-y-1">
+                                {zipParsed.map(b => {
+                                    const ok = b.parsed.rows.filter(r => r.errors.length === 0).length;
+                                    const noImg = b.parsed.rows.filter(r => r.fields.image_filename && !zipImages[r.fields.image_filename.normalize('NFC')]).length;
+                                    return (
+                                        <div key={b.tsvName} className="flex items-center gap-2 text-[11px] bg-dark-800 rounded px-2 py-1 border border-white/5">
+                                            <span className="flex-1 truncate text-gray-300" title={b.label}>{b.label}</span>
+                                            <span className="text-gray-500 flex-shrink-0">{PLATFORMS[b.platformId]?.name} · {RECOMMENDED_DIMENSIONS[b.formatId]}</span>
+                                            <span className="text-gray-400 flex-shrink-0">{ok} rijen</span>
+                                            {noImg > 0 && <span className="text-yellow-400 flex-shrink-0" title="Rijen waarvan het beeld niet in de zip zit">⚠ {noImg}</span>}
+                                        </div>
+                                    );
+                                })}
+                                <button onClick={generateAllFromZip} disabled={!!progress}
+                                    className="w-full mt-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold py-2 rounded-lg text-sm">
+                                    {progress ? `Bezig… ${progress.done}/${progress.total}` : `Genereer ${zipParsed.length} campagnes (${zipParsed.reduce((s, b) => s + b.parsed.rows.length, 0)} mockups)`}
+                                </button>
+                                {!defaults.brand && <p className="text-[10px] text-yellow-400">Kies hieronder eerst een brand.</p>}
+                            </div>
+                        )}
+                    </div>
+
                     {/* Mode toggle */}
                     <div>
                         <label className="block text-[11px] text-gray-400 mb-1">Modus</label>
