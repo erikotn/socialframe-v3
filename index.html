@@ -1248,15 +1248,44 @@
         const BULK_HEADERS_SIMPLE = ['naam', 'posttekst', 'headline', 'knop', 'url', 'image_filename', 'image_description', 'image_text'];
         const BULK_HEADERS_ADVANCED = ['brand', 'platform', 'format', 'frame', ...BULK_HEADERS_SIMPLE];
 
+        // Splits TSV in rijen/cellen. Standaard-TSV (Excel, Sheets, Python):
+        // een veld dat met " begint loopt tot de afsluitende ", mag tabs en
+        // regeleindes bevatten, en "" binnenin is één ". Lege rijen vallen weg.
+        const splitTSV = (text) => {
+            const s = String(text ?? '').replace(/\r\n?/g, '\n');
+            const rows = [];
+            let row = [], cell = '', i = 0, atStart = true;
+            while (i < s.length) {
+                const ch = s[i];
+                if (atStart && ch === '"') {
+                    i++;
+                    while (i < s.length) {
+                        if (s[i] === '"') {
+                            if (s[i + 1] === '"') { cell += '"'; i += 2; continue; }
+                            i++; break;
+                        }
+                        cell += s[i++];
+                    }
+                    atStart = false;
+                    continue;
+                }
+                if (ch === '\t') { row.push(cell); cell = ''; atStart = true; i++; continue; }
+                if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; atStart = true; i++; continue; }
+                cell += ch; atStart = false; i++;
+            }
+            if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+            return rows.filter(r => r.some(c => c.trim() !== ''));
+        };
+
         // Parse pasted TSV. Tolerant for extra/missing columns.
         // Returns { rows: [{rowNum, data, errors[], warnings[]}], headerError? }
         const parseTSV = (text, mode, simpleDefaults, brandKits) => {
             if (!text || !text.trim()) return { rows: [], headerError: 'Geen TSV-data geplakt.' };
 
-            const lines = text.replace(/\r\n/g, '\n').split('\n').filter(l => l.trim().length > 0);
+            const lines = splitTSV(text);
             if (lines.length < 2) return { rows: [], headerError: 'TSV moet minstens een header-rij + 1 data-rij hebben.' };
 
-            const headerCells = lines[0].split('\t').map(c => c.trim().toLowerCase());
+            const headerCells = lines[0].map(c => c.trim().toLowerCase());
             const expected = mode === 'simple' ? BULK_HEADERS_SIMPLE : BULK_HEADERS_ADVANCED;
             const missing = expected.filter(h => !headerCells.includes(h));
             // We staan ook toe dat sommige verplichte velden ontbreken (bv. headline) — die krijgen lege default.
@@ -1275,7 +1304,7 @@
 
             const rows = [];
             for (let i = 1; i < lines.length; i++) {
-                const cells = lines[i].split('\t');
+                const cells = lines[i];
                 const get = (col) => {
                     const j = idx(col);
                     return j >= 0 ? (cells[j] ?? '').trim() : '';
@@ -2175,10 +2204,10 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                         const short = tsvName.replace(/^SocialFrame\s*-\s*/i, '');
                         batches.push({ tsvName, label: `${zipBase} – ${short}`, platformId, formatId, text });
 
-                        const lines = text.replace(/\r\n/g, '\n').split('\n').filter(l => l.trim());
-                        const col = (lines[0] || '').split('\t').map(c => c.trim().toLowerCase()).indexOf('image_filename');
+                        const lines = splitTSV(text);
+                        const col = (lines[0] || []).map(c => c.trim().toLowerCase()).indexOf('image_filename');
                         if (col >= 0) lines.slice(1).forEach(l => {
-                            const fn = (l.split('\t')[col] || '').trim();
+                            const fn = (l[col] || '').trim();
                             if (fn) wanted.add(fn.normalize('NFC'));
                         });
                     }
