@@ -2176,6 +2176,9 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
             const [zipBatches, setZipBatches] = useState([]); // [{tsvName, label, platformId, formatId, text}]
             const [zipImages, setZipImages] = useState({});
             const [zipStatus, setZipStatus] = useState('');
+            // Standaard uit: grote batches met foto's maken de gallery-lijst te
+            // zwaar voor de edge function (alles staat inline in designs_v3).
+            const [zipToCloud, setZipToCloud] = useState(false);
 
             const FORMAT_BY_SIZE = { '1080x1080': 'feed-1-1', '1080x1350': 'feed-4-5', '1080x1920': 'story-9-16', '1200x627': 'feed-1-91' };
 
@@ -2264,7 +2267,7 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                 for (const b of jobs) {
                     const folder = zip.folder(b.label.replace(/[^a-z0-9 ()_-]/gi, '_'));
                     const { reportLines } = await renderRows({
-                        rows: b.valid, label: b.label, images: zipImages, shared: null, zip: folder,
+                        rows: b.valid, label: b.label, images: zipImages, shared: null, zip: folder, saveToCloud: zipToCloud,
                         onRowDone: () => setProgress({ done: ++done, total }),
                     });
                     folder.file('_report.txt', reportLines.join('\n'));
@@ -2273,12 +2276,12 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                 const zipBase = (jobs[0].label.split(' – ')[0] || 'socialframe').replace(/[^a-z0-9_-]/gi, '_');
                 saveAs(zipBlob, `${zipBase}_${Date.now()}.zip`);
                 setProgress(null);
-                if (onMockupsAdded) onMockupsAdded();
+                if (zipToCloud && onMockupsAdded) onMockupsAdded();
             };
 
             // Rendert rijen naar PNG's in `zip` en slaat ze op in de cloud-gallery
             // onder één bulk-run. Gedeeld door TSV-plak en pakket-zip.
-            const renderRows = async ({ rows, label, images, shared, zip, onRowDone }) => {
+            const renderRows = async ({ rows, label, images, shared, zip, onRowDone, saveToCloud = true }) => {
                 const bulkRunId = newRunId();
                 const bulkRunLabel = label;
                 const reportLines = [`SocialFrame v3 – bulk export`, `Campagne: ${label}`, `Modus: ${mode}`, `Totaal verwerkt: ${rows.length}`, ''];
@@ -2304,7 +2307,7 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                         const hasBriefing = (content.imageDescription && content.imageDescription.trim()) || (content.imageText && content.imageText.trim());
                         const awaitingPhoto = !content.mainImage && !!hasBriefing;
                         const designId = `${bulkRunId}-${String(i + 1).padStart(3, '0')}`;
-                        try {
+                        if (saveToCloud) try {
                             await apiCall('designs_v3', 'save', toDbDesign({
                                 id: designId,
                                 platformId: row.platformId,
@@ -2330,7 +2333,9 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                     }
                     if (onRowDone) onRowDone(i + 1);
                 }
-                reportLines.push('', `Cloud-gallery: ${cloudSaved}/${rows.length} mockups opgeslagen onder "${bulkRunLabel}".`);
+                reportLines.push('', saveToCloud
+                    ? `Cloud-gallery: ${cloudSaved}/${rows.length} mockups opgeslagen onder "${bulkRunLabel}".`
+                    : 'Cloud-gallery: niet opgeslagen (alleen download).');
                 return { bulkRunId, bulkRunLabel, reportLines };
             };
 
@@ -2400,6 +2405,12 @@ Geef alleen TSV (incl. header-rij), geen uitleg eromheen.`;
                                         </div>
                                     );
                                 })}
+                                <label className="flex items-center gap-2 mt-1 text-[11px] text-gray-300 cursor-pointer">
+                                    <input type="checkbox" checked={zipToCloud} onChange={e => setZipToCloud(e.target.checked)} />
+                                    Ook in cloud-gallery opslaan
+                                    <span className="text-gray-500">(uit = alleen download)</span>
+                                </label>
+                                {zipToCloud && <p className="text-[10px] text-yellow-400">Let op: veel mockups met foto kunnen de gallery te zwaar maken om te laden.</p>}
                                 <button onClick={generateAllFromZip} disabled={!!progress}
                                     className="w-full mt-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold py-2 rounded-lg text-sm">
                                     {progress ? `Bezig… ${progress.done}/${progress.total}` : `Genereer ${zipParsed.length} campagnes (${zipParsed.reduce((s, b) => s + b.parsed.rows.length, 0)} mockups)`}
